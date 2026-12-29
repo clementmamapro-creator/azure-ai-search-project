@@ -54,3 +54,41 @@ This project is a crash course on using Azure AI Search to build intelligent sea
 
 ## License
 This project is licensed under the MIT License.
+
+---
+
+## Security: Entra ID group filter (security trimming)
+*Sécurité : filtre par groupes Entra ID*
+
+Each chunk carries a `group_ids` field with the Entra ID groups allowed to read it.
+At query time, the app adds a filter so a user only gets chunks from their own groups.
+Forbidden chunks never leave the index, so they never reach the LLM.
+
+*Chaque chunk porte les groupes Entra ID autorisés. À chaque question, l'application ajoute un filtre : l'utilisateur ne reçoit que les chunks de ses groupes.*
+
+```
+user signs in ─► Entra ID token (groups claim)
+              ─► filter: group_ids/any(g: search.in(g, 'id1,id2', ','))
+              ─► Azure AI Search returns only allowed chunks ─► LLM ─► answer
+              ─► audit log (who, groups, documents returned)
+```
+
+| File | Role |
+|---|---|
+| `security/filters.py` | Builds the OData filter. No group → no search (fail closed). Rejects non-GUID values (OData injection). |
+| `security/entra_auth.py` | Reads the user's groups: from the Entra ID token (`AUTH_MODE=entra`) or from demo users (`AUTH_MODE=demo`). |
+| `security/audit.py` | One JSON line per search, optionally sent to Application Insights. |
+| `scripts/add_group_ids_field.py` | Adds `group_ids` (filterable, not retrievable) to the index. |
+| `scripts/assign_groups.py` | Writes groups on existing chunks from `security/group_mapping.json`. |
+| `tests/test_security.py` | Unit tests, no Azure needed: `python -m pytest tests` |
+
+### Try it / Essayer
+1. Fill `.env` (including `SEARCH_SERVICE_ADMIN_KEY` for the scripts).
+2. `python -m scripts.add_group_ids_field`
+3. `python -m scripts.assign_groups` (dry run), then `python -m scripts.assign_groups --apply`
+4. `python rag_app.py`, then open `/?as=alice` (brochures only), `/?as=bruno` (brochures + reviews) or `/?as=intern` (no group: refused).
+
+### Production notes
+- Set `AUTH_MODE=entra`, `ENTRA_TENANT_ID`, `ENTRA_API_AUDIENCE`, and enable the `groups` claim in the app registration.
+- Above 200 groups Entra ID sends an "overage" pointer: groups must then come from Microsoft Graph (`/me/transitiveMemberOf`). The app refuses for now (fail closed).
+- Better than `assign_groups.py`: set the groups during ingestion (blob metadata or source permissions mapped by the indexer), so new chunks are protected from the start.

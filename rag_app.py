@@ -7,10 +7,15 @@ from azure.search.documents import SearchClient
 
 from openai import AzureOpenAI
 
+from security.audit import audit
+from security.entra_auth import AuthError, get_current_user
+from security.filters import AccessDenied, build_group_filter
+
 # Load env
 load_dotenv()
 
 app = Flask(__name__)
+app.secret_key = os.getenv("FLASK_SECRET_KEY") or os.urandom(24)
 
 # -------------------------------
 # Azure AI Search Config
@@ -23,7 +28,8 @@ search_index = os.getenv('SEARCH_INDEX_NAME')
 # Azure OpenAI Config
 # -------------------------------
 openai_endpoint = os.getenv("AZURE_OPENAI_ENDPOINT")
-openai_key = os.getenv("AZURE_OPENAI_KEY")
+# .env names it AZURE_OPENAI_API_KEY; the old name is still accepted.
+openai_key = os.getenv("AZURE_OPENAI_API_KEY") or os.getenv("AZURE_OPENAI_KEY")
 deployment_name = os.getenv("AZURE_OPENAI_DEPLOYMENT")
 
 client = AzureOpenAI(
@@ -35,13 +41,16 @@ client = AzureOpenAI(
 # -------------------------------
 # SEARCH FUNCTION
 # -------------------------------
-def search_query(query):
+def search_query(query, user_groups):
+    # Security trimming happens INSIDE the search: forbidden chunks never reach the LLM.
+    security_filter = build_group_filter(user_groups)
     credential = AzureKeyCredential(search_key)
     search_client = SearchClient(search_endpoint, search_index, credential)
 
     results = search_client.search(
         query,
         top=5,
+        filter=security_filter,
         query_type="semantic",
         semantic_configuration_name="margies-index-semantic-configuration",
         select=["chunk", "title", "metadata_storage_path"]
@@ -110,9 +119,12 @@ def home():
 def ask():
     try:
         query = request.args["question"]
+        user, groups = get_current_user()
 
-        # Step 1: Retrieve
-        results = search_query(query)
+        # Step 1: Retrieve (only the user's chunks)
+        results = search_query(query, groups)
+        audit("SEARCH_OK", user, query=query, groups=groups,
+              returned=[r.get("title") for r in results])
 
         # Step 2: Generate
         answer, sources = generate_answer(query, results)
@@ -125,6 +137,12 @@ def ask():
             search_results=results
         )
 
+    except AuthError as e:
+        audit("AUTH_FAILED", "anonymous", reason=str(e))
+        return str(e), 401
+    except AccessDenied as e:
+        audit("ACCESS_DENIED", user, query=query, reason=str(e))
+        return str(e), 403
     except Exception as e:
         return str(e)
 
